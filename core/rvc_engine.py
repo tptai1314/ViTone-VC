@@ -321,3 +321,62 @@ class RVCEngine:
         self._was_silent = False
         out_audio, metrics = self.infer_chunk(pre.audio)
         return out_audio, metrics.total_gpu_ms + metrics.sola_ms
+
+    @torch.inference_mode()
+    def convert_offline(self, wav: np.ndarray, src_sr: int, out_sr: int = 48000) -> np.ndarray:
+        """Convert a short preview clip (e.g. 3-8 s) in one clean GPU pass for instant auditioning."""
+        if not self.synthesizer.is_loaded:
+            raise RuntimeError("Chua nap model giong.")
+
+        import soxr
+
+        with self._param_lock:
+            f0_method = self.f0_method
+            pitch_shift = self.pitch_shift
+            formant_shift = self.formant_shift
+            index_rate = self.index_rate
+            protect = self.protect
+            f0_min = self.f0_min
+            f0_max = self.f0_max
+
+        x = np.ascontiguousarray(wav, dtype=np.float32).reshape(-1)
+        wav_16k = soxr.resample(x, src_sr, 16000, quality="HQ").astype(np.float32, copy=False) if src_sr != 16000 else x
+
+        # Pad to exact multiple of 320 samples (20 ms @ 16 kHz)
+        rem = wav_16k.size % 320
+        if rem != 0:
+            wav_16k = np.pad(wav_16k, (0, 320 - rem))
+        n_frames = wav_16k.size // 160
+        wav_16k_t = torch.from_numpy(wav_16k)
+
+        feats = self.content_encoder.extract(wav_16k_t, target_frames=n_frames)
+        pitch, pitchf = self.pitch_manager.extract(
+            wav_16k_t,
+            target_frames=n_frames,
+            method=f0_method,
+            pitch_shift=pitch_shift,
+            f0_min=f0_min,
+            f0_max=f0_max,
+        )
+        feats = self.faiss_index.apply(feats, pitchf, index_rate=index_rate, protect=protect)
+
+        effective_voc_sr = self.synthesizer.sample_rate
+        if abs(formant_shift) > 1e-3:
+            ratio = float(2.0 ** (formant_shift / 12.0))
+            scaled_frames = max(4, int(round(n_frames * ratio)))
+            feats = F.interpolate(
+                feats.transpose(1, 2), size=scaled_frames, mode="linear", align_corners=False
+            ).transpose(1, 2)
+            pitchf_scaled = F.interpolate(pitchf.unsqueeze(1), size=scaled_frames, mode="nearest").squeeze(1)
+            pitchf_scaled = torch.where(pitchf_scaled > 0.0, pitchf_scaled / ratio, pitchf_scaled)
+            pitch, pitchf = quantize_f0_rvc(pitchf_scaled[0], f0_min=f0_min, f0_max=f0_max)
+            effective_voc_sr = int(round(self.synthesizer.sample_rate * ratio))
+
+        voc_audio = self.synthesizer.synthesize(feats, pitch, pitchf, sid=0)
+        if effective_voc_sr != out_sr:
+            voc_audio = soxr.resample(voc_audio, effective_voc_sr, out_sr, quality="HQ").astype(np.float32, copy=False)
+
+        peak = float(np.max(np.abs(voc_audio))) if voc_audio.size > 0 else 0.0
+        if peak > 0.95:
+            voc_audio = voc_audio * (0.92 / peak)
+        return np.ascontiguousarray(voc_audio, dtype=np.float32)

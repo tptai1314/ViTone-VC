@@ -84,9 +84,9 @@ def test_gui_two_tabs_smoke() -> None:
 
     app = ViToneApp()
     app.update()
-    app.tabs.set("Clone / Học Giọng Mới")
+    app.tabs.set("  Học Giọng Mới  ")
     app.update()
-    app.tabs.set("Đổi giọng Real-time")
+    app.tabs.set("  Đổi Giọng  ")
     app.update()
     app._on_close()
     cfg_user = ROOT / "configs" / "user_settings.json"
