@@ -1,4 +1,4 @@
-"""app/main.py — Entry point cho ứng dụng desktop ViMask-RT."""
+"""app/main.py — Entry point cho ứng dụng desktop ViTone-VC (RVC v2 Real-time Tiếng Việt)."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from core.config import AppConfig
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="ViMask-RT — Real-time Vietnamese Voice Anonymizer")
+    parser = argparse.ArgumentParser(description="ViTone-VC — Real-time Vietnamese RVC v2 Voice Changer")
     parser.add_argument(
         "--config",
         type=Path,
@@ -42,11 +42,9 @@ def main() -> None:
             )
         return
 
-    print(
-        f"ViMask-RT loaded '{args.config}' (preset={cfg.active_preset}, "
-        f"block={cfg.layer2_window.block_size_ms}ms, f0={cfg.layer3_inference.f0_method})."
-    )
-    print("Run `python tests/check_env.py` to verify hardware & audio setup.")
+    from app.ui import launch_gui
+
+    launch_gui(config_path=args.config)
 
 
 if __name__ == "__main__":

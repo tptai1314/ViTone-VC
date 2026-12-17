@@ -34,15 +34,17 @@ Xem chi tiết tại [CHECKLIST_APP_REALTIME.md](./CHECKLIST_APP_REALTIME.md).
 ```
 
 ## Khởi chạy nhanh
+- **Cách 1 (1-click):** Nhấp đúp file `run.bat`.
+- **Cách 2 (Terminal):**
 ```powershell
 # 1. Kích hoạt môi trường ảo Python 3.10
 .\.venv\Scripts\Activate.ps1
 
-# 2. Kiểm tra phần cứng, CUDA, ONNX và thiết bị âm thanh WASAPI
-python tests/check_env.py
+# 2. Mở App ViTone-VC (Phím tắt trong game: F9 bật/tắt đổi giọng, F10 mute mic)
+python -m app.main
 
-# 3. Test Tầng 1 (Thu mic WASAPI -> lọc ồn -> VAD -> nghe thử ra loa/VB-Cable)
-python tests/test_loopback.py
+# 3. (Tùy chọn) Kiểm tra phần cứng, CUDA, ONNX và thiết bị WASAPI
+python tests/check_env.py
 ```
 
 ## Cài đặt Mic ảo (Để đẩy giọng sang Discord / Zalo / Game)

@@ -106,18 +106,18 @@ flowchart LR
 
 > **Tiêu chí hoàn thành:** App đóng gói dùng được hàng ngày, chạy song song game nặng + Discord/Zalo không giật tiếng.
 
-- [ ] **Latency Profiler HUD:** Hiển thị thời gian từng tầng (`Denoise`, `VAD`, `ContentVec`, `F0`, `FAISS`, `Vocoder`, `SOLA`, `Total E2E`) theo công thức:
+- [x] **Latency Profiler HUD (`app/ui.py`):** Hiển thị thời gian từng tầng (`Denoise`, `VAD`, `ContentVec`, `F0`, `FAISS`, `Vocoder`, `SOLA`, `Total E2E`, `VRAM MB`, `UR/OR`) kèm đèn cảnh báo xanh/vàng/đỏ theo công thức:
   $$\text{Tổng độ trễ} \approx \text{Block Size} + \text{GPU Inference} + \text{SOLA Crossfade} + \text{Driver I/O}$$
-- [ ] **Giao diện gọn nhẹ (`CustomTkinter`):**
-  - [ ] Chọn Input Mic (WASAPI), Virtual Mic (`CABLE Input`), Monitor Output, nút Start/Stop + VU Meter.
-  - [ ] Chọn file `.pth` + `.index` đã clone sẵn, thanh trượt `Pitch Shift`, `Formant Shift`, `index_rate`, `protect`, `Block Size`, chọn `FCPE`/`RMVPE`, bật/tắt Denoise & ngưỡng `VAD/RMS`.
-  - [ ] Lưu/nạp Preset tiếng Việt (*Gaming Low-Latency*, *Chat Rõ Dấu*, *Nam → Nữ*).
-  - [ ] **Global Hotkeys** trong game: Bật/Tắt đổi giọng (Passthrough), Mute Mic.
-- [ ] **Test thực chiến Laptop Gaming (RTX 3050 4GB):**
+- [x] **Giao diện gọn nhẹ (`CustomTkinter` — `app/ui.py`, `app/main.py`):**
+  - [x] Chọn Input Mic (WASAPI), Virtual Mic (`CABLE Input`), Monitor Output, nút Start/Stop + VU Meter + đèn VAD.
+  - [x] Chọn file `.pth` + `.index` đã clone sẵn (nạp nền không treo UI), checkbox ONNX FP16, thanh trượt `Pitch Shift`, `Formant Shift`, `index_rate`, `protect`, `Block Size` (96/128/160 ms), chuyển nóng `FCPE`/`RMVPE`, bật/tắt Denoise & ngưỡng `VAD/RMS`.
+  - [x] Lưu/nạp tự động cấu hình (`configs/user_settings.json`) + Preset tiếng Việt 1-click (*Gaming FCPE*, *Rõ dấu RMVPE*, *Nam → Nữ*, *Model Ngoại*).
+  - [x] **Global Hotkeys** trong game: `F9` (Bật/Tắt đổi giọng — Passthrough), `F10` (Mute Mic).
+- [ ] **Test thực chiến Laptop Gaming (RTX 3050 4GB):** *(User tự test sau khi cài VB-Cable & chép `.pth` vào `assets/models/`)*
   - [ ] Test với Discord & Zalo (tắt Noise Suppression trùng lặp nếu đã bật Denoise trong app).
   - [ ] Test chạy song song game nặng 30–60 phút (khóa FPS chừa 15–20% GPU, `underrun = 0`).
   - [ ] Test đọc các câu tiếng Việt nhiều dấu hỏi/ngã & phụ âm cuối (`-p, -t, -c, -ch`, `s, x, th, ph`).
-  - [ ] Tạo `run.bat` 1-click khởi chạy.
+- [x] Tạo `run.bat` 1-click khởi chạy.
 
 ---
 
