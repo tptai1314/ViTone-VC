@@ -11,15 +11,17 @@ Xem chi tiết tại [CHECKLIST_APP_REALTIME.md](./CHECKLIST_APP_REALTIME.md).
 
 ## Cấu trúc dự án
 ```text
-├── core/                # Lõi xử lý âm thanh & AI
+├── core/                # Lõi xử lý âm thanh, suy luận AI & học giọng
 │   ├── config.py        # Cấu hình YAML & preset tiếng Việt
 │   ├── preprocess.py    # Tầng 1: Lọc ồn quạt/phím (RNNoise) + Silero VAD/RMS
-│   ├── rvc_engine.py    # Tầng 2-3: Sliding Window + ContentVec + FCPE/RMVPE + FAISS + NSF-HiFiGAN
-│   └── sola.py          # Tầng 4: Ghép sóng đồng pha SOLA
-├── app/                 # Giao diện & Audio I/O thực chiến
+│   ├── sliding_window.py# Tầng 2: Bộ đệm cửa sổ trượt 0-drift
+│   ├── content_encoder.py / pitch.py / faiss_index.py / rvc_synthesizer.py / rvc_engine.py
+│   ├── sola.py          # Tầng 4: Ghép sóng đồng pha SOLA
+│   └── trainer_preprocess.py / trainer.py  # Clone / Fine-tune giọng mới (.pth + .index) trên 4 GB VRAM
+├── app/                 # Giao diện 2 Tab (Real-time + Clone Giọng) & Audio I/O
 │   ├── devices.py       # Quét thiết bị WASAPI/ASIO & phát hiện VB-Cable
 │   ├── audio_io.py      # Thu Mic WASAPI + Lock-free Ring Buffer -> xuất VB-Cable / Monitor
-│   ├── ui.py            # Giao diện chọn giọng, nút nghe thử, HUD độ trễ, phím tắt
+│   ├── ui.py            # Tab 1: Đổi giọng Real-time + HUD trễ; Tab 2: Clone / Học Giọng Mới
 │   └── main.py          # Entry point (`python -m app.main`)
 ├── assets/
 │   ├── weights/         # ContentVec, FCPE, RMVPE weights

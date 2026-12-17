@@ -1,7 +1,8 @@
-"""Layer 5: Lightweight CustomTkinter Desktop GUI, Real-time Latency HUD & Global Hotkeys."""
+"""Layer 5: Lightweight CustomTkinter Desktop GUI (Real-time Voice Changer + 1-Click Voice Cloning Tab)."""
 
 from __future__ import annotations
 
+import gc
 import json
 import threading
 from pathlib import Path
@@ -10,18 +11,20 @@ from typing import Any
 
 import customtkinter as ctk
 import numpy as np
+import torch
 
 from app.audio_io import WasapiAudioEngine
 from app.devices import AudioDeviceInfo, list_low_latency_devices
 from core.config import AppConfig
 from core.preprocess import PreprocessResult
 from core.rvc_engine import RVCEngine
+from core.trainer import TrainConfig, train_rvc_voice
 
 USER_SETTINGS_PATH = Path("configs/user_settings.json")
 
 
 class ViToneApp(ctk.CTk):
-    """Main desktop window for ViTone-VC (RVC v2 Real-time Vietnamese Voice Changer)."""
+    """Main desktop window for ViTone-VC (Real-time Vietnamese Voice Changer + Voice Trainer)."""
 
     def __init__(self, config_path: str | Path = "configs/default_vi.yaml") -> None:
         super().__init__()
@@ -29,24 +32,28 @@ class ViToneApp(ctk.CTk):
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
 
-        self.title("ViTone-VC — RVC v2 Real-time Tiếng Việt")
-        self.geometry("980x760")
-        self.minsize(900, 700)
+        self.title("ViTone-VC — RVC v2 Real-time & Clone Giọng Tiếng Việt")
+        self.geometry("1000x800")
+        self.minsize(920, 720)
 
         self.config_path = Path(config_path)
         self.cfg = AppConfig.from_yaml(self.config_path)
 
-        # Runtime state
+        # Real-time state
         self._input_devices: list[AudioDeviceInfo] = []
         self._output_devices: list[AudioDeviceInfo] = []
         self._audio_engine: WasapiAudioEngine | None = None
         self._rvc_engine: RVCEngine | None = None
         self._rvc_lock = threading.Lock()
         self._loading_model = False
-
         self._passthrough = False
         self._muted = False
         self._hotkeys_registered = False
+
+        # Voice cloning / training state
+        self._train_audio_files: list[str] = []
+        self._training = False
+        self._train_stop_event = threading.Event()
 
         self._build_ui()
         self._refresh_devices()
@@ -63,20 +70,18 @@ class ViToneApp(ctk.CTk):
 
     def _build_ui(self) -> None:
         self.grid_columnconfigure(0, weight=1)
-        self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(1, weight=1)
 
         # --- Top Header & Action Bar ---
         header = ctk.CTkFrame(self, corner_radius=10)
-        header.grid(row=0, column=0, columnspan=2, padx=14, pady=(12, 8), sticky="ew")
+        header.grid(row=0, column=0, padx=14, pady=(12, 6), sticky="ew")
         header.grid_columnconfigure(1, weight=1)
 
-        title_lbl = ctk.CTkLabel(
+        ctk.CTkLabel(
             header,
-            text="ViTone-VC  •  RVC v2 Real-time Tiếng Việt",
+            text="ViTone-VC  •  RVC v2 Tiếng Việt",
             font=ctk.CTkFont(size=18, weight="bold"),
-        )
-        title_lbl.grid(row=0, column=0, padx=14, pady=10, sticky="w")
+        ).grid(row=0, column=0, padx=14, pady=10, sticky="w")
 
         self.status_lbl = ctk.CTkLabel(
             header,
@@ -120,9 +125,53 @@ class ViToneApp(ctk.CTk):
         )
         self.start_btn.pack(side="left", padx=(6, 0))
 
-        # --- Left Column: Audio Devices & Layer 1/2/4 Settings ---
-        left = ctk.CTkFrame(self, corner_radius=10)
-        left.grid(row=1, column=0, padx=(14, 7), pady=6, sticky="nsew")
+        # --- Center Tabview: Tab 1 (Real-time) + Tab 2 (Clone / Train Voice) ---
+        self.tabs = ctk.CTkTabview(self, corner_radius=10)
+        self.tabs.grid(row=1, column=0, padx=14, pady=4, sticky="nsew")
+        tab_rt = self.tabs.add("Đổi giọng Real-time")
+        tab_clone = self.tabs.add("Clone / Học Giọng Mới")
+
+        self._build_realtime_tab(tab_rt)
+        self._build_clone_tab(tab_clone)
+
+        # --- Bottom Panel: Real-time Latency Profiler HUD ---
+        hud = ctk.CTkFrame(self, corner_radius=10, fg_color="#0f172a")
+        hud.grid(row=2, column=0, padx=14, pady=(6, 12), sticky="ew")
+        hud.grid_columnconfigure(1, weight=1)
+
+        self.health_dot = ctk.CTkLabel(
+            hud,
+            text="● IDLE",
+            font=ctk.CTkFont(size=14, weight="bold"),
+            text_color="#64748b",
+            width=110,
+        )
+        self.health_dot.grid(row=0, column=0, rowspan=2, padx=(14, 8), pady=10, sticky="w")
+
+        self.hud_main_lbl = ctk.CTkLabel(
+            hud,
+            text="Est. E2E: -- ms  |  GPU Inference: -- ms  |  VRAM: -- MB  |  UR/OR: 0/0",
+            font=ctk.CTkFont(family="Consolas", size=13, weight="bold"),
+            text_color="#e2e8f0",
+        )
+        self.hud_main_lbl.grid(row=0, column=1, padx=8, pady=(10, 2), sticky="w")
+
+        self.hud_detail_lbl = ctk.CTkLabel(
+            hud,
+            text="Breakdown -> Denoise: -- | VAD: -- | ContentVec: -- | F0: -- | FAISS: -- | Vocoder: -- | SOLA: -- | Skip GPU: 0%",
+            font=ctk.CTkFont(family="Consolas", size=11),
+            text_color="#94a3b8",
+        )
+        self.hud_detail_lbl.grid(row=1, column=1, padx=8, pady=(0, 10), sticky="w")
+
+    def _build_realtime_tab(self, parent: ctk.CTkFrame) -> None:
+        parent.grid_columnconfigure(0, weight=1)
+        parent.grid_columnconfigure(1, weight=1)
+        parent.grid_rowconfigure(0, weight=1)
+
+        # Left column: Audio Devices & Layer 1/2/4
+        left = ctk.CTkFrame(parent, corner_radius=10)
+        left.grid(row=0, column=0, padx=(4, 6), pady=4, sticky="nsew")
         left.grid_columnconfigure(1, weight=1)
 
         ctk.CTkLabel(left, text="1. Thiết bị Âm thanh (WASAPI / ASIO)", font=ctk.CTkFont(size=14, weight="bold")).grid(
@@ -150,7 +199,6 @@ class ViToneApp(ctk.CTk):
         ctk.CTkSwitch(dev_opts, text="Bật Monitor tai nghe", variable=self.monitor_var).pack(side="left")
         ctk.CTkButton(dev_opts, text="Làm mới thiết bị", width=120, command=self._refresh_devices).pack(side="right")
 
-        # VU Meter + VAD badge
         vu_frame = ctk.CTkFrame(left, fg_color="#0f172a", corner_radius=8)
         vu_frame.grid(row=5, column=0, columnspan=2, padx=12, pady=(2, 10), sticky="ew")
         vu_frame.grid_columnconfigure(0, weight=1)
@@ -167,7 +215,6 @@ class ViToneApp(ctk.CTk):
         self.vu_bar.set(0.0)
         self.vu_bar.grid(row=1, column=0, padx=10, pady=(2, 8), sticky="ew")
 
-        # Layer 1 / 2 / 4 Performance controls
         ctk.CTkLabel(left, text="2. Lọc nhiễu, VAD & Độ trễ (Tầng 1–2–4)", font=ctk.CTkFont(size=14, weight="bold")).grid(
             row=6, column=0, columnspan=2, padx=12, pady=(4, 6), sticky="w"
         )
@@ -199,9 +246,9 @@ class ViToneApp(ctk.CTk):
             left, 10, "Ngưỡng VAD:", 0.10, 0.90, self.cfg.layer1_preprocess.vad_threshold, "{:.2f}"
         )
 
-        # --- Right Column: Voice Model & Vietnamese Tuning (Layer 3) ---
-        right = ctk.CTkFrame(self, corner_radius=10)
-        right.grid(row=1, column=1, padx=(7, 14), pady=6, sticky="nsew")
+        # Right column: Voice Model & Vietnamese Tuning
+        right = ctk.CTkFrame(parent, corner_radius=10)
+        right.grid(row=0, column=1, padx=(6, 4), pady=4, sticky="nsew")
         right.grid_columnconfigure(1, weight=1)
 
         ctk.CTkLabel(right, text="3. Model Giọng Clone (.pth / .index)", font=ctk.CTkFont(size=14, weight="bold")).grid(
@@ -237,7 +284,6 @@ class ViToneApp(ctk.CTk):
             side="right", padx=6
         )
 
-        # Quick Vietnamese Presets
         ctk.CTkLabel(right, text="4. Tinh chỉnh Tiếng Việt (Cập nhật trực tiếp)", font=ctk.CTkFont(size=14, weight="bold")).grid(
             row=4, column=0, columnspan=3, padx=12, pady=(4, 6), sticky="w"
         )
@@ -257,7 +303,6 @@ class ViToneApp(ctk.CTk):
             side="left", padx=4
         )
 
-        # Pitch extractor selector (FCPE vs RMVPE)
         f0_row = ctk.CTkFrame(right, fg_color="transparent")
         f0_row.grid(row=6, column=0, columnspan=3, padx=12, pady=4, sticky="ew")
         ctk.CTkLabel(f0_row, text="Bộ bắt cao độ (F0):").pack(side="left", padx=(0, 8))
@@ -282,35 +327,127 @@ class ViToneApp(ctk.CTk):
             right, 10, "protect (phụ âm):", 0.0, 0.5, self.cfg.layer3_inference.protect, "{:.2f}"
         )
 
-        # --- Bottom Panel: Layer 5 Real-time Latency Profiler HUD ---
-        hud = ctk.CTkFrame(self, corner_radius=10, fg_color="#0f172a")
-        hud.grid(row=2, column=0, columnspan=2, padx=14, pady=(6, 12), sticky="ew")
-        hud.grid_columnconfigure(1, weight=1)
+    def _build_clone_tab(self, parent: ctk.CTkFrame) -> None:
+        """Tab 2: 1-Click Voice Cloning / Fine-tuning from user audio files -> saves `.pth` & `.index`."""
+        parent.grid_columnconfigure(0, weight=1)
+        parent.grid_columnconfigure(1, weight=1)
+        parent.grid_rowconfigure(0, weight=1)
 
-        self.health_dot = ctk.CTkLabel(
-            hud,
-            text="● IDLE",
+        # Left: Input audio selection & training parameters
+        cfg_box = ctk.CTkFrame(parent, corner_radius=10)
+        cfg_box.grid(row=0, column=0, padx=(4, 6), pady=4, sticky="nsew")
+        cfg_box.grid_columnconfigure(1, weight=1)
+        cfg_box.grid_rowconfigure(2, weight=1)
+
+        ctk.CTkLabel(
+            cfg_box,
+            text="1. Chọn File Giọng Mẫu (Khuyên dùng 3–15 phút sạch)",
             font=ctk.CTkFont(size=14, weight="bold"),
-            text_color="#64748b",
-            width=110,
-        )
-        self.health_dot.grid(row=0, column=0, rowspan=2, padx=(14, 8), pady=10, sticky="w")
+        ).grid(row=0, column=0, columnspan=2, padx=12, pady=(10, 6), sticky="w")
 
-        self.hud_main_lbl = ctk.CTkLabel(
-            hud,
-            text="Est. E2E: -- ms  |  GPU Inference: -- ms  |  VRAM: -- MB  |  UR/OR: 0/0",
-            font=ctk.CTkFont(family="Consolas", size=13, weight="bold"),
-            text_color="#e2e8f0",
+        file_btns = ctk.CTkFrame(cfg_box, fg_color="transparent")
+        file_btns.grid(row=1, column=0, columnspan=2, padx=12, pady=4, sticky="ew")
+        ctk.CTkButton(file_btns, text="+ Thêm file audio (.wav/.mp3/.m4a)", command=self._add_train_files).pack(
+            side="left"
         )
-        self.hud_main_lbl.grid(row=0, column=1, padx=8, pady=(10, 2), sticky="w")
+        ctk.CTkButton(file_btns, text="Xóa danh sách", width=110, fg_color="#475569", command=self._clear_train_files).pack(
+            side="right"
+        )
 
-        self.hud_detail_lbl = ctk.CTkLabel(
-            hud,
-            text="Breakdown -> Denoise: -- | VAD: -- | ContentVec: -- | F0: -- | FAISS: -- | Vocoder: -- | SOLA: -- | Skip GPU: 0%",
-            font=ctk.CTkFont(family="Consolas", size=11),
-            text_color="#94a3b8",
+        self.train_files_box = ctk.CTkTextbox(cfg_box, height=130, font=ctk.CTkFont(family="Consolas", size=11))
+        self.train_files_box.grid(row=2, column=0, columnspan=2, padx=12, pady=6, sticky="nsew")
+        self.train_files_box.insert("1.0", "(Chưa chọn file audio nào. Bấm '+ Thêm file audio' ở trên.)\n")
+        self.train_files_box.configure(state="disabled")
+
+        ctk.CTkLabel(cfg_box, text="2. Thiết lập Học Giọng (An toàn cho RTX 3050 4GB)", font=ctk.CTkFont(size=14, weight="bold")).grid(
+            row=3, column=0, columnspan=2, padx=12, pady=(8, 6), sticky="w"
         )
-        self.hud_detail_lbl.grid(row=1, column=1, padx=8, pady=(0, 10), sticky="w")
+
+        ctk.CTkLabel(cfg_box, text="Tên giọng lưu:").grid(row=4, column=0, padx=12, pady=5, sticky="w")
+        self.train_name_entry = ctk.CTkEntry(cfg_box, placeholder_text="vd: giong_nu_vn")
+        self.train_name_entry.insert(0, "giong_clone_1")
+        self.train_name_entry.grid(row=4, column=1, padx=12, pady=5, sticky="ew")
+
+        sr_row = ctk.CTkFrame(cfg_box, fg_color="transparent")
+        sr_row.grid(row=5, column=0, columnspan=2, padx=12, pady=5, sticky="ew")
+        ctk.CTkLabel(sr_row, text="Sample Rate:").pack(side="left", padx=(0, 8))
+        self.train_sr_var = ctk.StringVar(value="40k")
+        ctk.CTkSegmentedButton(sr_row, values=["40k", "48k"], variable=self.train_sr_var).pack(side="left")
+        ctk.CTkLabel(sr_row, text="Batch:").pack(side="left", padx=(16, 6))
+        self.train_bs_var = ctk.StringVar(value="2")
+        ctk.CTkSegmentedButton(sr_row, values=["2", "4"], variable=self.train_bs_var).pack(side="left")
+
+        ep_row = ctk.CTkFrame(cfg_box, fg_color="transparent")
+        ep_row.grid(row=6, column=0, columnspan=2, padx=12, pady=5, sticky="ew")
+        ctk.CTkLabel(ep_row, text="Số Epochs:").pack(side="left", padx=(0, 8))
+        self.train_ep_lbl = ctk.CTkLabel(ep_row, text="80", width=36)
+        self.train_ep_lbl.pack(side="right")
+        self.train_ep_slider = ctk.CTkSlider(
+            ep_row,
+            from_=20,
+            to=250,
+            number_of_steps=23,
+            command=lambda v: self.train_ep_lbl.configure(text=f"{int(round(v))}"),
+        )
+        self.train_ep_slider.set(80)
+        self.train_ep_slider.pack(side="left", fill="x", expand=True, padx=6)
+
+        self.train_denoise_var = ctk.BooleanVar(value=True)
+        ctk.CTkSwitch(
+            cfg_box,
+            text="Tự lọc nhiễu nền (RNNoise) trước khi học (tắt nếu thu studio sạch)",
+            variable=self.train_denoise_var,
+        ).grid(row=7, column=0, columnspan=2, padx=12, pady=(6, 12), sticky="w")
+
+        # Right: Live Progress, Logs & Start/Stop Training
+        prog_box = ctk.CTkFrame(parent, corner_radius=10)
+        prog_box.grid(row=0, column=1, padx=(6, 4), pady=4, sticky="nsew")
+        prog_box.grid_columnconfigure(0, weight=1)
+        prog_box.grid_rowconfigure(3, weight=1)
+
+        ctk.CTkLabel(prog_box, text="3. Tiến trình Huấn Luyện & Lưu Model", font=ctk.CTkFont(size=14, weight="bold")).grid(
+            row=0, column=0, padx=12, pady=(10, 6), sticky="w"
+        )
+
+        act_row = ctk.CTkFrame(prog_box, fg_color="transparent")
+        act_row.grid(row=1, column=0, padx=12, pady=4, sticky="ew")
+        self.train_start_btn = ctk.CTkButton(
+            act_row,
+            text="Bắt đầu Học Giọng",
+            fg_color="#16a34a",
+            hover_color="#15803d",
+            font=ctk.CTkFont(weight="bold"),
+            command=self._start_training_async,
+        )
+        self.train_start_btn.pack(side="left", fill="x", expand=True, padx=(0, 6))
+
+        self.train_stop_btn = ctk.CTkButton(
+            act_row,
+            text="Dừng",
+            width=90,
+            fg_color="#dc2626",
+            hover_color="#b91c1c",
+            state="disabled",
+            command=self._request_stop_training,
+        )
+        self.train_stop_btn.pack(side="right")
+
+        self.train_prog_bar = ctk.CTkProgressBar(prog_box, height=14)
+        self.train_prog_bar.set(0.0)
+        self.train_prog_bar.grid(row=2, column=0, padx=12, pady=(8, 6), sticky="ew")
+
+        self.train_log_box = ctk.CTkTextbox(prog_box, font=ctk.CTkFont(family="Consolas", size=11))
+        self.train_log_box.grid(row=3, column=0, padx=12, pady=(4, 12), sticky="nsew")
+        self.train_log_box.insert(
+            "1.0",
+            "Hướng dẫn nhanh:\n"
+            "1. Chọn 1 hoặc nhiều file giọng sạch (không nhạc nền, không lẫn 2 người).\n"
+            "2. Đặt tên giọng -> bấm 'Bắt đầu Học Giọng'.\n"
+            "3. App sẽ tự cắt đoạn bằng Silero VAD, trích ContentVec + RMVPE,\n"
+            "   fine-tune RVC v2 và tự lưu file .pth + .index vào assets/models/.\n"
+            "4. Học xong quay lại Tab 1 chọn model vừa tạo và nói real-time ngay!\n",
+        )
+        self.train_log_box.configure(state="disabled")
 
     def _add_slider_row(
         self,
@@ -339,7 +476,128 @@ class ViToneApp(ctk.CTk):
         return slider, val_lbl
 
     # =========================================================================
-    # Device & Model Discovery
+    # Voice Cloning / Training Handlers (Tab 2)
+    # =========================================================================
+
+    def _add_train_files(self) -> None:
+        paths = filedialog.askopenfilenames(
+            title="Chọn file âm thanh giọng mẫu",
+            filetypes=[("Audio files", "*.wav *.mp3 *.flac *.ogg *.m4a *.aac"), ("All files", "*.*")],
+        )
+        if not paths:
+            return
+        for p in paths:
+            if p not in self._train_audio_files:
+                self._train_audio_files.append(p)
+        self._render_train_files()
+
+    def _clear_train_files(self) -> None:
+        self._train_audio_files.clear()
+        self._render_train_files()
+
+    def _render_train_files(self) -> None:
+        self.train_files_box.configure(state="normal")
+        self.train_files_box.delete("1.0", "end")
+        if not self._train_audio_files:
+            self.train_files_box.insert("1.0", "(Chưa chọn file audio nào. Bấm '+ Thêm file audio' ở trên.)\n")
+        else:
+            for i, p in enumerate(self._train_audio_files, 1):
+                self.train_files_box.insert("end", f"{i}. {Path(p).name}  ({p})\n")
+        self.train_files_box.configure(state="disabled")
+
+    def _append_train_log(self, msg: str) -> None:
+        def _do() -> None:
+            self.train_log_box.configure(state="normal")
+            self.train_log_box.insert("end", msg + "\n")
+            self.train_log_box.see("end")
+            self.train_log_box.configure(state="disabled")
+
+        self.after(0, _do)
+
+    def _start_training_async(self) -> None:
+        if self._training:
+            return
+        if not self._train_audio_files:
+            self._append_train_log("[LỖI] Bạn chưa chọn file audio giọng mẫu nào!")
+            return
+        voice_name = self.train_name_entry.get().strip() or "giong_clone_1"
+        sr = 48000 if self.train_sr_var.get() == "48k" else 40000
+        epochs = int(round(self.train_ep_slider.get()))
+        batch_size = int(self.train_bs_var.get())
+        use_denoise = bool(self.train_denoise_var.get())
+
+        # Stop live audio & release inference GPU memory so full 4 GB VRAM is available for fine-tuning
+        self._stop_audio()
+        with self._rvc_lock:
+            self._rvc_engine = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        self._training = True
+        self._train_stop_event.clear()
+        self.train_start_btn.configure(state="disabled", text="Đang học giọng...")
+        self.train_stop_btn.configure(state="normal")
+        self.train_prog_bar.set(0.0)
+        self.train_log_box.configure(state="normal")
+        self.train_log_box.delete("1.0", "end")
+        self.train_log_box.configure(state="disabled")
+        self._set_status(f"Đang học giọng '{voice_name}' ({epochs} epochs, {sr // 1000}k)...", "#38bdf8")
+
+        tcfg = TrainConfig(
+            voice_name=voice_name,
+            audio_paths=list(self._train_audio_files),
+            sample_rate=sr,
+            epochs=epochs,
+            batch_size=batch_size,
+            use_denoise=use_denoise,
+        )
+
+        def _on_progress(_stage: str, pct: float, msg: str) -> None:
+            self.after(0, lambda p=pct: self.train_prog_bar.set(max(0.0, min(1.0, p))))
+            self._append_train_log(msg)
+
+        def _worker() -> None:
+            try:
+                res = train_rvc_voice(tcfg, on_progress=_on_progress, stop_event=self._train_stop_event)
+
+                def _on_done() -> None:
+                    self._refresh_model_lists()
+                    self.pth_var.set(str(res.pth_path))
+                    self.idx_var.set(str(res.index_path))
+                    self.index_slider.set(0.50)
+                    self.index_val_lbl.configure(text="0.50")
+                    self._set_status(
+                        f"Học xong '{res.pth_path.name}'! Qua Tab 1 bấm 'Nạp Model Giọng' để dùng ngay.",
+                        "#4ade80",
+                    )
+
+                self.after(0, _on_done)
+            except InterruptedError as exc:
+                self._append_train_log(f"[ĐÃ DỪNG] {exc}")
+                self._set_status("Đã dừng huấn luyện theo yêu cầu", "#f59e0b")
+            except Exception as exc:
+                self._append_train_log(f"[LỖI] {exc}")
+                self._set_status(f"Lỗi học giọng: {exc}", "#f87171")
+            finally:
+                self._training = False
+                self.after(
+                    0,
+                    lambda: (
+                        self.train_start_btn.configure(state="normal", text="Bắt đầu Học Giọng"),
+                        self.train_stop_btn.configure(state="disabled"),
+                    ),
+                )
+
+        threading.Thread(target=_worker, name="ViTone-Trainer", daemon=True).start()
+
+    def _request_stop_training(self) -> None:
+        if self._training:
+            self._train_stop_event.set()
+            self._append_train_log("Đang yêu cầu dừng an toàn sau bước hiện tại...")
+
+    # =========================================================================
+    # Device & Model Discovery (Tab 1)
     # =========================================================================
 
     @staticmethod
@@ -371,7 +629,6 @@ class ViToneApp(ctk.CTk):
         if self.in_dev_var.get() not in in_labels:
             self.in_dev_var.set(in_labels[0])
 
-        # Prefer Virtual Mic (VB-Cable) as default output if available
         if self.out_dev_var.get() not in out_labels:
             virtual_outs = [self._fmt_dev(d) for d in self._output_devices if d.is_virtual]
             self.out_dev_var.set(virtual_outs[0] if virtual_outs else out_labels[0])
@@ -425,7 +682,7 @@ class ViToneApp(ctk.CTk):
             self.idx_var.set(path)
 
     # =========================================================================
-    # Engine Control, Presets & Hotkeys
+    # Real-time Engine Control, Presets & Hotkeys
     # =========================================================================
 
     def _apply_preset(self, kind: str) -> None:
@@ -461,11 +718,7 @@ class ViToneApp(ctk.CTk):
     def _on_f0_changed(self, value: str) -> None:
         method = value.lower()
         if self._rvc_engine is not None and method in ("fcpe", "rmvpe"):
-            threading.Thread(
-                target=self._rvc_engine.set_f0_method,
-                args=(method,),
-                daemon=True,
-            ).start()
+            threading.Thread(target=self._rvc_engine.set_f0_method, args=(method,), daemon=True).start()
 
     def _sync_live_params(self) -> None:
         self.cfg.layer1_preprocess.denoise_backend = "rnnoise" if self.denoise_var.get() else "none"
@@ -487,11 +740,11 @@ class ViToneApp(ctk.CTk):
         self.after(0, lambda: self.status_lbl.configure(text=f"Trạng thái: {text}", text_color=color))
 
     def _load_selected_model_async(self) -> None:
-        if self._loading_model:
+        if self._loading_model or self._training:
             return
         pth = self.pth_var.get()
         if not pth or not Path(pth).exists():
-            self._set_status("Chưa chọn file .pth hợp lệ (chép vào assets/models/)", "#f59e0b")
+            self._set_status("Chưa chọn file .pth hợp lệ (chép vào assets/models/ hoặc học ở Tab 2)", "#f59e0b")
             return
 
         idx = self.idx_var.get()
@@ -529,6 +782,9 @@ class ViToneApp(ctk.CTk):
         return self._rvc_engine.process_block(pre)
 
     def _toggle_start_stop(self) -> None:
+        if self._training:
+            self._set_status("Đang huấn luyện giọng — hãy chờ xong hoặc bấm Dừng ở Tab 2", "#f59e0b")
+            return
         if self._audio_engine is not None and self._audio_engine.is_running:
             self._stop_audio()
         else:
@@ -543,7 +799,6 @@ class ViToneApp(ctk.CTk):
         self.cfg.layer2_window.block_size_ms = int(self.block_var.get())
         self._sync_live_params()
 
-        # Rebuild sliding window / SOLA if block_size changed while an RVC model is already loaded
         if self._rvc_engine is not None and self._rvc_engine.window.block_size_ms != self.cfg.layer2_window.block_size_ms:
             from core.sliding_window import SlidingWindowBuffer
             from core.sola import SolaCrossfader
@@ -620,7 +875,6 @@ class ViToneApp(ctk.CTk):
     def _update_hud_loop(self) -> None:
         if self._audio_engine is not None and self._audio_engine.is_running:
             s = self._audio_engine.get_stats()
-            # Map RMS [-65, -5] dBFS -> [0.0, 1.0]
             norm_vu = float(np.clip((s.rms_db + 65.0) / 60.0, 0.0, 1.0))
             self.vu_bar.set(0.0 if self._muted else norm_vu)
 
@@ -674,7 +928,6 @@ class ViToneApp(ctk.CTk):
                     )
                 )
 
-            # Traffic-light health indicator (GPU < 50% Block Size = optimal)
             if gpu_ms >= 0.85 * block_ms or s.out_underruns > 5:
                 self.health_dot.configure(text="● OVERLOAD", text_color="#f87171")
             elif gpu_ms >= 0.50 * block_ms:
@@ -763,6 +1016,7 @@ class ViToneApp(ctk.CTk):
                 lbl.configure(text=fmt.format(v))
 
     def _on_close(self) -> None:
+        self._train_stop_event.set()
         self._save_user_settings()
         self._stop_audio()
         if self._hotkeys_registered:
