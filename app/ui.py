@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import gc
 import json
 import queue
 import shutil
+import sys
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from tkinter import filedialog
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 import customtkinter as ctk
 import numpy as np
@@ -31,6 +34,26 @@ USER_SETTINGS_PATH = ROOT_DIR / "configs" / "user_settings.json"
 MODELS_DIR = ROOT_DIR / "assets" / "models"
 BUILTIN_PREVIEW_WAV = ROOT_DIR / "assets" / "samples" / "preview_vi.wav"
 USER_PREVIEW_WAV = ROOT_DIR / "assets" / "samples" / "my_voice_preview.wav"
+
+
+@contextlib.contextmanager
+def _windows_com_scope() -> Iterator[None]:
+    """Initialize Windows COM (MTA) on worker threads so PortAudio WASAPI never fails with WdmSyncIoctl."""
+    initialized = False
+    if sys.platform == "win32":
+        try:
+            hr = ctypes.windll.ole32.CoInitializeEx(None, 0)
+            initialized = hr in (0, 1)  # S_OK or S_FALSE
+        except Exception:
+            pass
+    try:
+        yield
+    finally:
+        if initialized:
+            try:
+                ctypes.windll.ole32.CoUninitialize()
+            except Exception:
+                pass
 
 
 @dataclass(frozen=True)
@@ -833,49 +856,50 @@ class ViToneApp(ctk.CTk):
             self._set_status(f"Đang chuyển đổi câu mẫu sang '{entry.display_name}'...", "#38bdf8")
 
             def _worker() -> None:
-                try:
-                    wav, sr = sf.read(str(sample_path), dtype="float32", always_2d=False)
-                    if wav.ndim > 1:
-                        wav = wav.mean(axis=1)
-                    with self._rvc_lock:
-                        assert self._rvc_engine is not None
-                        converted = self._rvc_engine.convert_offline(wav, src_sr=sr, out_sr=48000)
-
-                    stereo = np.column_stack((converted, converted)).astype(np.float32, copy=False)
-                    self._set_status(f"🔊 Đang phát thử giọng '{entry.display_name}'...", "#4ade80")
-                    sd.stop()
-
-                    # Try selected speaker/monitor device first, fallback cleanly to Windows default mixer
-                    played = False
+                with _windows_com_scope():
                     try:
-                        out_dev = resolve_low_latency_device(
-                            mon_dev_idx,
-                            is_input=False,
-                            preferred_host_apis=preferred_apis,
-                            prefer_virtual_output=False,
-                        )
-                        play_sr = int(out_dev.default_samplerate) or 48000
-                        play_audio = stereo
-                        if play_sr != 48000:
-                            import soxr
+                        wav, sr = sf.read(str(sample_path), dtype="float32", always_2d=False)
+                        if wav.ndim > 1:
+                            wav = wav.mean(axis=1)
+                        with self._rvc_lock:
+                            assert self._rvc_engine is not None
+                            converted = self._rvc_engine.convert_offline(wav, src_sr=sr, out_sr=48000)
 
-                            mono_rs = soxr.resample(converted, 48000, play_sr, quality="HQ").astype(np.float32)
-                            play_audio = np.column_stack((mono_rs, mono_rs))
-                        sd.play(play_audio, samplerate=play_sr, device=out_dev.index, blocking=True)
-                        played = True
-                    except Exception:
-                        pass
+                        stereo = np.column_stack((converted, converted)).astype(np.float32, copy=False)
+                        self._set_status(f"🔊 Đang phát thử giọng '{entry.display_name}'...", "#4ade80")
+                        sd.stop()
 
-                    if not played:
-                        sd.play(stereo, samplerate=48000, device=None, blocking=True)
+                        # Try selected speaker/monitor device first, fallback cleanly to Windows default mixer
+                        played = False
+                        try:
+                            out_dev = resolve_low_latency_device(
+                                mon_dev_idx,
+                                is_input=False,
+                                preferred_host_apis=preferred_apis,
+                                prefer_virtual_output=False,
+                            )
+                            play_sr = int(out_dev.default_samplerate) or 48000
+                            play_audio = stereo
+                            if play_sr != 48000:
+                                import soxr
 
-                    if self._preview_busy:
-                        self._set_status(f"Nghe thử xong '{entry.display_name}'. Bấm 'Bắt đầu đổi giọng' để dùng ngay!")
-                except Exception as exc:
-                    self._set_status(f"Lỗi nghe thử: {exc}", "#f87171")
-                finally:
-                    self._preview_busy = False
-                    self._post_ui(lambda: self.preview_btn.configure(text="🔊 Nghe thử giọng này"))
+                                mono_rs = soxr.resample(converted, 48000, play_sr, quality="HQ").astype(np.float32)
+                                play_audio = np.column_stack((mono_rs, mono_rs))
+                            sd.play(play_audio, samplerate=play_sr, device=out_dev.index, blocking=True)
+                            played = True
+                        except Exception:
+                            pass
+
+                        if not played:
+                            sd.play(stereo, samplerate=48000, device=None, blocking=True)
+
+                        if self._preview_busy:
+                            self._set_status(f"Nghe thử xong '{entry.display_name}'. Bấm 'Bắt đầu đổi giọng' để dùng ngay!")
+                    except Exception as exc:
+                        self._set_status(f"Lỗi nghe thử: {exc}", "#f87171")
+                    finally:
+                        self._preview_busy = False
+                        self._post_ui(lambda: self.preview_btn.configure(text="🔊 Nghe thử giọng này"))
 
             threading.Thread(target=_worker, daemon=True).start()
 
@@ -896,32 +920,53 @@ class ViToneApp(ctk.CTk):
         preferred_apis = tuple(self.cfg.audio.preferred_host_apis)
 
         def _worker() -> None:
-            try:
-                in_dev = resolve_low_latency_device(
-                    in_dev_idx,
-                    is_input=True,
-                    preferred_host_apis=preferred_apis,
-                )
-                sr = 48000
-                dur = 4.0
-                ch = min(1, in_dev.max_input_channels) or 1
-                self._set_status("🎙 Hãy nói 1 câu tiếng Việt trong 4 giây...", "#38bdf8")
+            with _windows_com_scope():
+                try:
+                    in_dev = resolve_low_latency_device(
+                        in_dev_idx,
+                        is_input=True,
+                        preferred_host_apis=preferred_apis,
+                    )
+                    dur = 4.0
+                    sr = int(in_dev.default_samplerate) or 48000
+                    self._set_status("🎙 Hãy nói 1 câu tiếng Việt trong 4 giây...", "#38bdf8")
 
-                rec = sd.rec(int(sr * dur), samplerate=sr, channels=ch, dtype="float32", device=in_dev.index)
-                for sec_left in (4, 3, 2, 1):
-                    self._post_ui(lambda s=sec_left: self.rec_preview_btn.configure(text=f"🎙 Đang thu... {s}s"))
-                    time.sleep(1.0)
-                sd.wait()
+                    rec = None
+                    last_err: Exception | None = None
+                    # Try WASAPI selected mic (1ch -> 2ch), then fallback to default Windows mic
+                    attempts = [
+                        (in_dev.index, sr, 1),
+                        (in_dev.index, sr, min(2, max(1, in_dev.max_input_channels))),
+                        (None, 48000, 1),
+                        (None, 44100, 1),
+                    ]
+                    for dev_arg, sr_arg, ch_arg in attempts:
+                        try:
+                            rec = sd.rec(int(sr_arg * dur), samplerate=sr_arg, channels=ch_arg, dtype="float32", device=dev_arg)
+                            sr = sr_arg
+                            last_err = None
+                            break
+                        except Exception as e:
+                            last_err = e
 
-                USER_PREVIEW_WAV.parent.mkdir(parents=True, exist_ok=True)
-                sf.write(str(USER_PREVIEW_WAV), rec.reshape(-1), sr)
-                self._post_ui(lambda: self.preview_src_var.set("Giọng tôi thu"))
-                self._set_status("Đã thu xong 4s giọng bạn! Bấm '🔊 Nghe thử giọng này' để nghe thử.", "#4ade80")
-            except Exception as exc:
-                self._set_status(f"Lỗi thu mẫu: {exc}", "#f87171")
-            finally:
-                self._recording_preview = False
-                self._post_ui(lambda: self.rec_preview_btn.configure(state="normal", text="🎙 Thu 4s giọng tôi để thử"))
+                    if rec is None:
+                        raise RuntimeError(f"Khong the mo mic thu am ({last_err})")
+
+                    for sec_left in (4, 3, 2, 1):
+                        self._post_ui(lambda s=sec_left: self.rec_preview_btn.configure(text=f"🎙 Đang thu... {s}s"))
+                        time.sleep(1.0)
+                    sd.wait()
+
+                    mono = rec[:, 0] if rec.ndim > 1 else rec.reshape(-1)
+                    USER_PREVIEW_WAV.parent.mkdir(parents=True, exist_ok=True)
+                    sf.write(str(USER_PREVIEW_WAV), mono.astype(np.float32, copy=False), sr)
+                    self._post_ui(lambda: self.preview_src_var.set("Giọng tôi thu"))
+                    self._set_status("Đã thu xong 4s giọng bạn! Bấm '🔊 Nghe thử giọng này' để nghe thử.", "#4ade80")
+                except Exception as exc:
+                    self._set_status(f"Lỗi thu mẫu: {exc}", "#f87171")
+                finally:
+                    self._recording_preview = False
+                    self._post_ui(lambda: self.rec_preview_btn.configure(state="normal", text="🎙 Thu 4s giọng tôi để thử"))
 
         threading.Thread(target=_worker, daemon=True).start()
 
