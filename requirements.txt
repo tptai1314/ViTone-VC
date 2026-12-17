@@ -10,6 +10,7 @@ soundfile>=0.12.1
 librosa>=0.10.2
 
 # RVC v2 Core & Acceleration
+onnx>=1.16.0
 onnxruntime-gpu>=1.19.0
 faiss-cpu>=1.8.0
 transformers>=4.44.0,<5.0.0
