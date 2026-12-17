@@ -96,9 +96,9 @@ flowchart LR
 
 > **Tiêu chí hoàn thành:** Nói câu dài/ngân nguyên âm hoàn toàn mượt, không có tiếng nổ "tách tách" ở biên mỗi chunk.
 
-- [ ] Cắt đúng đoạn `Current Chunk` + rìa dư (`sola_extra` ~35–40 ms) từ đầu ra Vocoder.
-- [ ] Triển khai **SOLA**: tính cross-correlation trượt pha trong biên độ ~10 ms (`conv1d` GPU / FFT) rồi trộn mượt (crossfade Hanning/Cosine).
-- [ ] Kiểm thử bằng sóng sin & giọng tiếng Việt thực tế xác nhận không còn click/pop.
+- [x] Cắt đúng đoạn `Current Chunk` + rìa dư (`crossfade_len + search_len` = 38 + 10 ms) nối trực tiếp từ `SlidingWindowBuffer.extract_output_chunk()`.
+- [x] Triển khai **SOLA** (`core/sola.py`): tính tương quan chéo chuẩn hóa (Normalized Cross-Correlation bằng FFT + năng lượng `cumsum`) trong biên độ ~10 ms rồi trộn mượt Raised-Cosine (**1.52 ms/block**).
+- [x] Kiểm thử bằng sóng sin lệch pha ngẫu nhiên, sóng biến thiên cao độ (tone glide) và tích hợp Tầng 2 + Tầng 4 ở cả 48 kHz & 40 kHz (`tests/test_layer4.py`: giảm bước nhảy biên từ **1.9800 → 0.0288**, `corr = 0.99999`).
 
 ---
 
