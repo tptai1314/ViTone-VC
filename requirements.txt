@@ -1,0 +1,30 @@
+# Core PyTorch (CUDA 12.4 - installed via --index-url https://download.pytorch.org/whl/cu124)
+torch>=2.4.0,<2.7.0
+torchaudio>=2.4.0,<2.7.0
+
+# Numerical & Audio DSP
+numpy>=1.26.0,<2.1.0
+scipy>=1.11.0
+sounddevice>=0.4.7
+soundfile>=0.12.1
+librosa>=0.10.2
+
+# RVC v2 Core & Acceleration
+onnxruntime-gpu>=1.19.0
+faiss-cpu>=1.8.0
+transformers>=4.44.0,<5.0.0
+safetensors>=0.4.3
+huggingface-hub>=0.25.0
+torchfcpe>=0.0.4
+einops>=0.8.0
+
+# Denoise & VAD (Layer 1)
+pyrnnoise>=0.4.6
+silero-vad>=5.1.2
+
+# Config, UI & Utilities
+pyyaml>=6.0.2
+customtkinter>=5.2.2
+keyboard>=0.13.5
+psutil>=6.0.0
+tqdm>=4.66.0

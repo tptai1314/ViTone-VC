@@ -1,0 +1,76 @@
+# Cấu hình mặc định cho App RVC v2 Real-time tối ưu Tiếng Việt
+# Phần cứng tham chiếu: Laptop RTX 3050 4GB VRAM (Windows WASAPI)
+
+active_preset: gaming_vi
+
+audio:
+  preferred_host_apis:
+    - "Windows WASAPI"
+    - "ASIO"
+  input_device: null          # Tự động chọn mic mặc định WASAPI nếu để null
+  output_device: null         # Đặt tên chứa "CABLE Input" / "VoiceMeeter" sau khi cài VB-Cable
+  monitor_device: null        # Tai nghe nghe thử trực tiếp (tùy chọn)
+  enable_monitor: false
+  sample_rate: 48000          # Đồng bộ 48kHz hoặc 40kHz (tránh resample tầng OS)
+  channels: 1
+  wasapi_exclusive: false     # Bật true nếu thiết bị hỗ trợ và muốn giảm thêm ~5-10ms
+
+layer1_preprocess:
+  denoise_backend: "rnnoise"  # "none" | "rnnoise"
+  vad_enabled: true
+  vad_threshold: 0.45         # Ngưỡng Silero VAD (0.0 - 1.0)
+  rms_threshold_db: -48.0     # Ngưỡng âm lượng tối thiểu (dBFS)
+  vad_hangover_ms: 200        # Giữ cổng mở 200ms tránh cắt cụt phụ âm cuối (-p, -t, -c, -ch)
+  silence_fade_ms: 8          # Fade-out mượt khi đóng cổng tránh tiếng bụp
+
+layer2_window:
+  past_context_ms: 800        # 0.8s (Gaming) - 1.0s (Chat chất lượng cao)
+  block_size_ms: 128          # 80 - 160ms; GPU Inference phải < 50% block_size_ms
+  right_padding_ms: 30        # 20 - 40ms chống méo biên phải
+
+layer3_inference:
+  device: "cuda"
+  precision: "fp16"           # Bắt buộc fp16 trên RTX 3050 4GB để tiết kiệm VRAM
+  backend: "pytorch"          # "pytorch" | "onnx" | "tensorrt"
+  content_encoder_path: "assets/weights/contentvec-best"
+  f0_method: "fcpe"           # "fcpe" (Gaming ~5-10ms) | "rmvpe" (Chuẩn dấu hỏi/ngã ~15-25ms)
+  f0_min: 50.0
+  f0_max: 1100.0
+  pitch_shift: 0.0            # Semitones (VD: Nam -> Nữ: +10 đến +12)
+  formant_shift: 0.0          # Semitones (VD: +0.5 đến +1.5 nếu giọng bị chói/dày)
+  model_path: ""              # Đường dẫn file .pth giọng clone sẵn trong assets/models/
+  index_path: ""              # Đường dẫn file .index tương ứng trong assets/models/
+  index_rate: 0.15            # 0.0-0.2 cho model ngoại ngữ; 0.4-0.6 cho model giọng Việt
+  protect: 0.35               # 0.33-0.50 bảo vệ phụ âm vô thanh (s, x, th, ph, t, k)
+
+layer4_sola:
+  enabled: true
+  extra_ms: 38                # Rìa dư SOLA crossfade (35-40ms)
+  search_ms: 10               # Biên độ trượt pha tìm tương quan chéo (~10ms)
+
+presets:
+  gaming_vi:
+    description: "Chơi game độ trễ thấp (~140-180ms), ưu tiên FCPE & RNNoise"
+    denoise_backend: "rnnoise"
+    past_context_ms: 800
+    block_size_ms: 128
+    right_padding_ms: 25
+    f0_method: "fcpe"
+    index_rate: 0.15
+    protect: 0.35
+
+  chat_high_quality_vi:
+    description: "Voice chat chuẩn 6 thanh điệu (dấu hỏi/ngã), dùng RMVPE"
+    denoise_backend: "rnnoise"
+    past_context_ms: 1000
+    block_size_ms: 160
+    right_padding_ms: 35
+    f0_method: "rmvpe"
+    index_rate: 0.50
+    protect: 0.42
+
+  foreign_model_safe_vi:
+    description: "Dùng model giọng nước ngoài nói tiếng Việt ít bị lơ lớ"
+    f0_method: "fcpe"
+    index_rate: 0.10
+    protect: 0.45

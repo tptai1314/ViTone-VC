@@ -1,0 +1,50 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Model weights, indices, and ONNX/TensorRT engines
+assets/weights/*
+!assets/weights/.gitkeep
+assets/models/*
+!assets/models/.gitkeep
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+*.index
+*.onnx
+*.engine
+*.trt
+*.bin
+
+# Audio files and recordings
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.m4a
+
+# Logs and local configs
+logs/
+*.log
+configs/local*.yaml
+configs/user*.json
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
