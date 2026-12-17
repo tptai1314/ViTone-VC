@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import gc
 import json
+import queue
 import shutil
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from tkinter import filedialog
-from typing import Any
+from typing import Any, Callable
 
 import customtkinter as ctk
 import numpy as np
@@ -25,10 +26,11 @@ from core.preprocess import PreprocessResult
 from core.rvc_engine import RVCEngine
 from core.trainer import TrainConfig, train_rvc_voice
 
-USER_SETTINGS_PATH = Path("configs/user_settings.json")
-MODELS_DIR = Path("assets/models")
-BUILTIN_PREVIEW_WAV = Path("assets/samples/preview_vi.wav")
-USER_PREVIEW_WAV = Path("assets/samples/my_voice_preview.wav")
+ROOT_DIR = Path(__file__).resolve().parents[1]
+USER_SETTINGS_PATH = ROOT_DIR / "configs" / "user_settings.json"
+MODELS_DIR = ROOT_DIR / "assets" / "models"
+BUILTIN_PREVIEW_WAV = ROOT_DIR / "assets" / "samples" / "preview_vi.wav"
+USER_PREVIEW_WAV = ROOT_DIR / "assets" / "samples" / "my_voice_preview.wav"
 
 
 @dataclass(frozen=True)
@@ -109,7 +111,10 @@ class ViToneApp(ctk.CTk):
         self._audio_engine: WasapiAudioEngine | None = None
         self._rvc_engine: RVCEngine | None = None
         self._rvc_lock = threading.Lock()
+        self._ui_queue: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
         self._loading_model = False
+        self._pending_load_entry: VoiceEntry | None = None
+        self._pending_on_ready: Callable[[], None] | None = None
         self._preview_busy = False
         self._recording_preview = False
 
@@ -134,7 +139,7 @@ class ViToneApp(ctk.CTk):
             self._select_voice(self._voices[0].voice_id, auto_load=False)
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.after(120, self._update_hud_loop)
+        self.after(50, self._update_hud_loop)
 
     # =========================================================================
     # UI Layout
@@ -698,11 +703,20 @@ class ViToneApp(ctk.CTk):
         if auto_load:
             self._ensure_voice_loaded_async(entry)
 
-    def _ensure_voice_loaded_async(self, entry: VoiceEntry, on_ready: Any = None) -> None:
+    def _post_ui(self, fn: Callable[[], None]) -> None:
+        """Thread-safe dispatch to the Tkinter main thread (never calls Tk from worker threads)."""
+        self._ui_queue.put(fn)
+
+    def _ensure_voice_loaded_async(self, entry: VoiceEntry, on_ready: Callable[[], None] | None = None) -> None:
         if self._training:
             self._set_status("Đang học giọng mới — vui lòng chờ xong", "#f59e0b")
             return
+
         if self._loading_model:
+            self._pending_load_entry = entry
+            if on_ready is not None:
+                self._pending_on_ready = on_ready
+                self._set_status(f"Đang nạp giọng '{entry.display_name}', sẽ tự phát thử ngay khi xong...", "#38bdf8")
             return
 
         if self._rvc_engine is not None and self._rvc_engine.is_ready and self._loaded_voice_id == entry.voice_id:
@@ -710,27 +724,58 @@ class ViToneApp(ctk.CTk):
                 on_ready()
             return
 
+        # Snapshot ALL Tk values on the main thread before starting worker thread
+        block_ms = int(self.block_var.get())
+        f0_method = self.f0_var.get().lower()
+        use_onnx = bool(self.onnx_var.get())
+        pitch_shift = float(self.pitch_slider.get())
+        formant_shift = float(self.formant_slider.get())
+        index_rate = float(self.index_slider.get())
+        protect = float(self.protect_slider.get())
+        sola_enabled = bool(self.sola_var.get())
+
         self._loading_model = True
+        self._pending_load_entry = None
+        self._pending_on_ready = None
         self._set_status(f"Đang chuẩn bị giọng '{entry.display_name}'...", "#38bdf8")
 
         def _worker() -> None:
+            loaded_ok = False
             try:
-                self.cfg.layer2_window.block_size_ms = int(self.block_var.get())
-                self.cfg.layer3_inference.f0_method = self.f0_var.get().lower()
-                use_onnx = bool(self.onnx_var.get())
+                self.cfg.layer2_window.block_size_ms = block_ms
+                self.cfg.layer3_inference.f0_method = f0_method
                 with self._rvc_lock:
                     if self._rvc_engine is None:
                         self._rvc_engine = RVCEngine(self.cfg, init_dummy_if_no_model=False)
                     self._rvc_engine.load_voice_model(entry.pth_path, entry.index_path, use_onnx=use_onnx)
+                    self._rvc_engine.sola.enabled = sola_enabled
+                    self._rvc_engine.update_params(
+                        pitch_shift=pitch_shift,
+                        formant_shift=formant_shift,
+                        index_rate=index_rate,
+                        protect=protect,
+                    )
                     self._loaded_voice_id = entry.voice_id
-                    self._sync_live_params()
+                loaded_ok = True
                 self._set_status(f"Đã sẵn sàng giọng: {entry.display_name}", "#4ade80")
-                if on_ready is not None:
-                    self.after(0, on_ready)
             except Exception as exc:
                 self._set_status(f"Không nạp được giọng '{entry.display_name}': {exc}", "#f87171")
             finally:
-                self._loading_model = False
+                def _after_load() -> None:
+                    self._loading_model = False
+                    pend_entry = self._pending_load_entry
+                    pend_cb = self._pending_on_ready
+                    self._pending_load_entry = None
+                    self._pending_on_ready = None
+
+                    if pend_entry is not None and pend_entry.voice_id != self._loaded_voice_id:
+                        self._ensure_voice_loaded_async(pend_entry, on_ready=pend_cb or on_ready)
+                    elif loaded_ok:
+                        cb = pend_cb or on_ready
+                        if cb is not None:
+                            cb()
+
+                self._post_ui(_after_load)
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -778,6 +823,11 @@ class ViToneApp(ctk.CTk):
             return
 
         def _do_preview() -> None:
+            # Snapshot Tk state on the main thread before spawning worker
+            self._sync_live_params()
+            mon_dev_idx = self._parse_dev_index(self.mon_dev_var.get())
+            preferred_apis = tuple(self.cfg.audio.preferred_host_apis)
+
             self._preview_busy = True
             self.preview_btn.configure(text="⏹ Dừng nghe thử")
             self._set_status(f"Đang chuyển đổi câu mẫu sang '{entry.display_name}'...", "#38bdf8")
@@ -789,26 +839,43 @@ class ViToneApp(ctk.CTk):
                         wav = wav.mean(axis=1)
                     with self._rvc_lock:
                         assert self._rvc_engine is not None
-                        self._sync_live_params()
                         converted = self._rvc_engine.convert_offline(wav, src_sr=sr, out_sr=48000)
 
-                    # Pick speaker/headphone device (prefer non-virtual output so user actually hears it!)
-                    out_dev = resolve_low_latency_device(
-                        self._parse_dev_index(self.mon_dev_var.get()),
-                        is_input=False,
-                        preferred_host_apis=tuple(self.cfg.audio.preferred_host_apis),
-                        prefer_virtual_output=False,
-                    )
+                    stereo = np.column_stack((converted, converted)).astype(np.float32, copy=False)
                     self._set_status(f"🔊 Đang phát thử giọng '{entry.display_name}'...", "#4ade80")
                     sd.stop()
-                    sd.play(converted, samplerate=48000, device=out_dev.index, blocking=True)
+
+                    # Try selected speaker/monitor device first, fallback cleanly to Windows default mixer
+                    played = False
+                    try:
+                        out_dev = resolve_low_latency_device(
+                            mon_dev_idx,
+                            is_input=False,
+                            preferred_host_apis=preferred_apis,
+                            prefer_virtual_output=False,
+                        )
+                        play_sr = int(out_dev.default_samplerate) or 48000
+                        play_audio = stereo
+                        if play_sr != 48000:
+                            import soxr
+
+                            mono_rs = soxr.resample(converted, 48000, play_sr, quality="HQ").astype(np.float32)
+                            play_audio = np.column_stack((mono_rs, mono_rs))
+                        sd.play(play_audio, samplerate=play_sr, device=out_dev.index, blocking=True)
+                        played = True
+                    except Exception:
+                        pass
+
+                    if not played:
+                        sd.play(stereo, samplerate=48000, device=None, blocking=True)
+
                     if self._preview_busy:
                         self._set_status(f"Nghe thử xong '{entry.display_name}'. Bấm 'Bắt đầu đổi giọng' để dùng ngay!")
                 except Exception as exc:
                     self._set_status(f"Lỗi nghe thử: {exc}", "#f87171")
                 finally:
                     self._preview_busy = False
-                    self.after(0, lambda: self.preview_btn.configure(text="🔊 Nghe thử giọng này"))
+                    self._post_ui(lambda: self.preview_btn.configure(text="🔊 Nghe thử giọng này"))
 
             threading.Thread(target=_worker, daemon=True).start()
 
@@ -825,13 +892,15 @@ class ViToneApp(ctk.CTk):
 
         self._recording_preview = True
         self.rec_preview_btn.configure(state="disabled", text="🎙 Chuẩn bị thu...")
+        in_dev_idx = self._parse_dev_index(self.in_dev_var.get())
+        preferred_apis = tuple(self.cfg.audio.preferred_host_apis)
 
         def _worker() -> None:
             try:
                 in_dev = resolve_low_latency_device(
-                    self._parse_dev_index(self.in_dev_var.get()),
+                    in_dev_idx,
                     is_input=True,
-                    preferred_host_apis=tuple(self.cfg.audio.preferred_host_apis),
+                    preferred_host_apis=preferred_apis,
                 )
                 sr = 48000
                 dur = 4.0
@@ -840,19 +909,19 @@ class ViToneApp(ctk.CTk):
 
                 rec = sd.rec(int(sr * dur), samplerate=sr, channels=ch, dtype="float32", device=in_dev.index)
                 for sec_left in (4, 3, 2, 1):
-                    self.after(0, lambda s=sec_left: self.rec_preview_btn.configure(text=f"🎙 Đang thu... {s}s"))
+                    self._post_ui(lambda s=sec_left: self.rec_preview_btn.configure(text=f"🎙 Đang thu... {s}s"))
                     time.sleep(1.0)
                 sd.wait()
 
                 USER_PREVIEW_WAV.parent.mkdir(parents=True, exist_ok=True)
                 sf.write(str(USER_PREVIEW_WAV), rec.reshape(-1), sr)
-                self.after(0, lambda: self.preview_src_var.set("Giọng tôi thu"))
+                self._post_ui(lambda: self.preview_src_var.set("Giọng tôi thu"))
                 self._set_status("Đã thu xong 4s giọng bạn! Bấm '🔊 Nghe thử giọng này' để nghe thử.", "#4ade80")
             except Exception as exc:
                 self._set_status(f"Lỗi thu mẫu: {exc}", "#f87171")
             finally:
                 self._recording_preview = False
-                self.after(0, lambda: self.rec_preview_btn.configure(state="normal", text="🎙 Thu 4s giọng tôi để thử"))
+                self._post_ui(lambda: self.rec_preview_btn.configure(state="normal", text="🎙 Thu 4s giọng tôi để thử"))
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -919,7 +988,7 @@ class ViToneApp(ctk.CTk):
             )
 
     def _set_status(self, text: str, color: str = "#cbd5e1") -> None:
-        self.after(0, lambda: self.status_lbl.configure(text=text, text_color=color))
+        self._post_ui(lambda: self.status_lbl.configure(text=text, text_color=color))
 
     # =========================================================================
     # Real-time Audio Start / Stop & Hotkeys
@@ -1052,8 +1121,8 @@ class ViToneApp(ctk.CTk):
         try:
             import keyboard
 
-            keyboard.add_hotkey("f9", lambda: self.after(0, self._toggle_passthrough))
-            keyboard.add_hotkey("f10", lambda: self.after(0, self._toggle_mute))
+            keyboard.add_hotkey("f9", lambda: self._post_ui(self._toggle_passthrough))
+            keyboard.add_hotkey("f10", lambda: self._post_ui(self._toggle_mute))
             self._hotkeys_registered = True
         except Exception:
             self._hotkeys_registered = False
@@ -1093,7 +1162,7 @@ class ViToneApp(ctk.CTk):
             self.train_log_box.see("end")
             self.train_log_box.configure(state="disabled")
 
-        self.after(0, _do)
+        self._post_ui(_do)
 
     def _start_training_async(self) -> None:
         if self._training:
@@ -1135,7 +1204,7 @@ class ViToneApp(ctk.CTk):
         )
 
         def _on_progress(_stage: str, pct: float, msg: str) -> None:
-            self.after(0, lambda p=pct: self.train_prog_bar.set(max(0.0, min(1.0, p))))
+            self._post_ui(lambda p=pct: self.train_prog_bar.set(max(0.0, min(1.0, p))))
             self._append_train_log(msg)
 
         def _worker() -> None:
@@ -1150,7 +1219,7 @@ class ViToneApp(ctk.CTk):
                         "#4ade80",
                     )
 
-                self.after(0, _on_done)
+                self._post_ui(_on_done)
             except InterruptedError as exc:
                 self._append_train_log(f"[ĐÃ DỪNG] {exc}")
                 self._set_status("Đã dừng học giọng", "#f59e0b")
@@ -1159,8 +1228,7 @@ class ViToneApp(ctk.CTk):
                 self._set_status(f"Lỗi học giọng: {exc}", "#f87171")
             finally:
                 self._training = False
-                self.after(
-                    0,
+                self._post_ui(
                     lambda: (
                         self.train_start_btn.configure(state="normal", text="Bắt đầu Học Giọng"),
                         self.train_stop_btn.configure(state="disabled"),
@@ -1179,6 +1247,17 @@ class ViToneApp(ctk.CTk):
     # =========================================================================
 
     def _update_hud_loop(self) -> None:
+        # Drain all thread-safe UI callbacks posted by background workers
+        while True:
+            try:
+                fn = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                fn()
+            except Exception:
+                pass
+
         if self._audio_engine is not None and self._audio_engine.is_running:
             s = self._audio_engine.get_stats()
             norm_vu = float(np.clip((s.rms_db + 65.0) / 60.0, 0.0, 1.0))
@@ -1224,7 +1303,7 @@ class ViToneApp(ctk.CTk):
             else:
                 self.health_dot.configure(text=f"● Mượt (~{int(est_e2e)}ms)", text_color="#4ade80")
 
-        self.after(120, self._update_hud_loop)
+        self.after(50, self._update_hud_loop)
 
     def _save_user_settings(self) -> None:
         data: dict[str, Any] = {
