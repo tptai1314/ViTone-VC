@@ -1,1 +1,5 @@
-"""core/rvc_engine.py — Sliding Window + ContentVec/mHuBERT + FCPE/RMVPE (Pitch Mean Shifting) + FAISS + NSF-HiFiGAN (ONNX FP16)."""
+"""core/rvc_engine.py — Layer 2 (Sliding Window) + Layer 3 (ContentVec + FCPE/RMVPE + FAISS + NSF-HiFiGAN)."""
+
+from core.sliding_window import SlidingWindowBuffer, WindowFrame
+
+__all__ = ["SlidingWindowBuffer", "WindowFrame"]

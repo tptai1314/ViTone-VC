@@ -64,12 +64,12 @@ flowchart LR
 
 > **Tiêu chí hoàn thành:** Cấp đúng khung 1.0–1.2 giây ở mỗi chu kỳ `block_size`, không lệch mẫu (`sample drift = 0`) khi chạy liên tục > 30 phút.
 
-- [ ] Xây dựng Circular Sliding Window (`core/rvc_engine.py`) quản lý 3 vùng:
-  - [ ] `Past Context` (~0.8–1.0 s): giữ liền mạch ngữ điệu và thanh điệu câu.
-  - [ ] `Current Chunk` (`block_size`, 80–160 ms; mặc định 128 ms).
-  - [ ] `Right Padding` (~20–40 ms): chống méo sóng biên phải.
-- [ ] Đồng bộ resampler độ trễ thấp giữa **16 kHz** (ContentVec / $F_0$) và **40 kHz / 48 kHz** (NSF-HiFiGAN).
-- [ ] Viết unit test kiểm tra không lệch mẫu sau 10.000 chu kỳ.
+- [x] Xây dựng Circular Sliding Window (`core/sliding_window.py`, re-export ở `core/rvc_engine.py`) quản lý 3 vùng:
+  - [x] `Past Context` (~0.8–1.0 s): giữ liền mạch ngữ điệu và thanh điệu câu.
+  - [x] `Current Chunk` (`block_size`, 80–160 ms; mặc định 128 ms).
+  - [x] `Right Padding` (~20–40 ms): chống méo sóng biên phải.
+- [x] Đồng bộ resampler độ trễ thấp (`soxr`) giữa **16 kHz** (ContentVec stride 320 / $F_0$ hop 160) và **40 kHz / 48 kHz** (NSF-HiFiGAN, `corr = 0.9994`).
+- [x] Viết unit test kiểm tra không lệch mẫu sau 10.000 chu kỳ (`tests/test_layer2.py` — `max_drift = 0.0000` mẫu @ 48 kHz, tốc độ **0.046 ms/chu kỳ**).
 
 ---
 
